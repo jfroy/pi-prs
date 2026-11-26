@@ -27,6 +27,12 @@ import {
   fetchThreadCount,
 } from "./feedback.ts";
 import { samePullRequest } from "./watch-state.ts";
+import {
+  type EventSupport,
+  type Listen,
+  type Listener,
+  createEventSupport,
+} from "./events.ts";
 
 function isFeedbackSnapshot(
   snapshot: FeedbackSnapshot | ThreadCountSnapshot,
@@ -41,6 +47,14 @@ function isFeedbackSnapshot(
 const IDLE_INTERVAL_MS = 60_000;
 const WATCH_INTERVAL_MS = 30_000;
 const MAX_BACKOFF_MS = 300_000;
+/**
+ * With an attached event stream, a watched pull request is still read this
+ * often: conversation comments have no event type, and an event can be missed
+ * while the stream reconnects.
+ */
+const EVENT_WATCH_INTERVAL_MS = 120_000;
+/** Events arrive in bursts (a push, then its check suites); one read covers them. */
+const EVENT_SETTLE_MS = 2_000;
 
 export interface PollerTimer {
   set(callback: () => void, delay: number): unknown;
@@ -63,6 +77,10 @@ export interface PollerOptions {
   /** Watch intent changes only; stopping the poller preserves the intent. */
   onWatchChange?: (target: PullRequestTarget | undefined) => void;
   timers?: PollerTimer;
+  /** Wakes the poller on GitHub events for the watched pull request; without it, it only polls. */
+  listen?: Listen;
+  events?: EventSupport;
+  now?: () => number;
 }
 
 export interface WatchResult {
@@ -112,6 +130,90 @@ export function createPoller(options: PollerOptions): Poller {
   let ciStatus: PullRequestSnapshot["ci"];
   let unresolvedThreadCount = 0;
 
+  const now = options.now ?? Date.now;
+  const support = options.events ?? createEventSupport(now);
+  let listener:
+    | { url: string; attached: boolean; handle?: Listener }
+    | undefined;
+
+  const stopListener = (): void => {
+    const current = listener;
+    listener = undefined;
+    current?.handle?.stop();
+  };
+
+  /** Changes to the watched pull request arrive as events right now. */
+  const eventsLive = (): boolean =>
+    listener?.attached === true && listener.url === discovered?.target.url;
+
+  const watchInterval = (): number => {
+    // Without check suite events, a running CI is still polled at the watch cadence.
+    const ciNeedsPolling = ciStatus?.state === "running" && !support.coversCi();
+    return eventsLive() && !ciNeedsPolling
+      ? EVENT_WATCH_INTERVAL_MS
+      : WATCH_INTERVAL_MS;
+  };
+
+  /** Poll sooner than scheduled, for example after an event. */
+  const requestCycle = (delay: number): void => {
+    if (!active || pendingWatch) return;
+    if (cycleRunning) {
+      restartRequested = true;
+      return;
+    }
+    if (timer !== undefined) timers.clear(timer);
+    timer = timers.set(() => {
+      timer = undefined;
+      void cycle();
+    }, delay);
+  };
+
+  /** Keep one event listener on the watched, open pull request, and none otherwise. */
+  const syncListener = (): void => {
+    const listen = options.listen;
+    const target =
+      active && watching && discovered?.lifecycle === "open"
+        ? discovered.target
+        : undefined;
+    if (!listen || !target || !support.available()) {
+      stopListener();
+      return;
+    }
+    if (listener?.url === target.url) return;
+    stopListener();
+    if (now() < support.retryAt(target.url)) return;
+    const url = target.url;
+    const entry: { url: string; attached: boolean; handle?: Listener } = {
+      url,
+      attached: false,
+    };
+    const mine = () => listener === entry;
+    listener = entry;
+    entry.handle = listen(cwd, url, support.types(), {
+      onAttach: () => {
+        if (!mine()) return;
+        entry.attached = true;
+        support.attached(url);
+        // Changes made before the stream attached are not delivered: read now.
+        requestCycle(0);
+      },
+      onEvent: () => {
+        if (mine()) requestCycle(EVENT_SETTLE_MS);
+      },
+      onExit: (exit) => {
+        if (!mine()) return;
+        listener = undefined;
+        support.record(url, exit);
+        if (exit.kind === "ended" || exit.kind === "unsupported") {
+          syncListener();
+        } else if (!cycleRunning && !pendingWatch) {
+          // Back to the plain polling cadence until events work again.
+          schedule(state?.health ?? "ok");
+        }
+      },
+    });
+  };
+
   const reportWatch = (target: PullRequestTarget | undefined): void => {
     try {
       options.onWatchChange?.(target);
@@ -126,6 +228,7 @@ export function createPoller(options: PollerOptions): Poller {
     watching = false;
     pendingResume = undefined;
     resumeBaseline = false;
+    stopListener();
     if (report && hadIntent) reportWatch(undefined);
     return token;
   };
@@ -177,7 +280,7 @@ export function createPoller(options: PollerOptions): Poller {
     if (!active) return;
     if (timer !== undefined) timers.clear(timer);
 
-    const base = watching ? WATCH_INTERVAL_MS : IDLE_INTERVAL_MS;
+    const base = watching ? watchInterval() : IDLE_INTERVAL_MS;
     const delay =
       health === "ok"
         ? base
@@ -414,6 +517,7 @@ export function createPoller(options: PollerOptions): Poller {
       publish(nextHealth);
     } finally {
       cycleRunning = false;
+      syncListener();
       // A watch/unwatch may already have scheduled a newer timer. Preserve it.
       // If it fired while this cycle was busy, restart using the latest health.
       if (active && restartRequested && !pendingWatch) {
@@ -451,6 +555,7 @@ export function createPoller(options: PollerOptions): Poller {
     },
     stop: () => {
       active = false;
+      stopListener();
       restartRequested = false;
       pendingWatch = undefined;
       if (timer !== undefined) timers.clear(timer);
@@ -591,6 +696,7 @@ export function createPoller(options: PollerOptions): Poller {
       } finally {
         if (pendingWatch === request) {
           pendingWatch = undefined;
+          syncListener();
           schedule(state?.health ?? "ok");
         }
       }

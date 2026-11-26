@@ -29,6 +29,16 @@ then checks GitHub every 30 seconds for new comments, reviews, and failed checks
 New feedback starts an agent turn when pi is idle or queues a follow-up when
 it's busy, without interrupting its current work.
 
+Where GitHub's event subscriptions are available (a public preview, used through
+`gh event listen`), watching also follows the pull request's events. A submitted
+review, a push, a merge or close, or a new merge conflict triggers a check
+within seconds. While the event stream is attached, the 30-second checks become
+a check every 2 minutes, because conversation comments have no event and an
+event can be missed while the stream reconnects. GitHub doesn't serve check
+suite events yet, so CI that is still running keeps the 30-second checks.
+Without access to the preview, or with a gh release that has no `gh event`,
+watching checks every 30 seconds as before and tries events again an hour later.
+
 Watching is saved with the session. Resuming or reloading automatically
 reattaches to the same open pull request without repeating babysitting
 instructions or feedback already recorded on the active session branch. New
@@ -162,6 +172,8 @@ feedback to pi as a follow-up when it's busy or starts a turn when it's idle.
 ## 🧰 Requirements
 
 - [GitHub CLI](https://cli.github.com/), authenticated with `gh auth login`
+- Optional: a gh release with `gh event listen` and access to GitHub's event
+  subscriptions preview, for event-driven watching
 
 ## 📄 License
 

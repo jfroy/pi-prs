@@ -22,6 +22,7 @@ import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
 import { FEEDBACK_MESSAGE_TYPE, registerFeedbackRenderer } from "./message.ts";
+import { spawnListen } from "./events.ts";
 import { createPoller } from "./poller.ts";
 import {
   restoreWatch,
@@ -42,6 +43,8 @@ export default async function (pi: ExtensionAPI) {
 
   const poller = createPoller({
     pi,
+    // GitHub event subscriptions wake the poller while watching; polling is the fallback.
+    listen: spawnListen,
     onWatchChange: (target) => {
       if (!sessionActive) return;
       if (!target && !savedTarget) return;
